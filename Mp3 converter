@@ -1,0 +1,228 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p src/main/java/com/example/audio
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } }
+          }
+          rootProject.name = 'audio'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.example.audio'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.audio'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies { implementation 'com.github.NorthernCaptain:TAndroidLame:1.1' }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Звук из видео"
+                  android:theme="@android:style/Theme.Material">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > src/main/java/com/example/audio/MainActivity.java <<'EOF'
+          package com.example.audio;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.DocumentsContract;
+          import android.view.Gravity;
+          import android.widget.*;
+          import com.naman14.androidlame.*;
+          import java.io.OutputStream;
+          import java.nio.*;
+
+          public class MainActivity extends Activity {
+              private Uri video;
+              private TextView status;
+              private Button button;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  if (state != null) video = state.getParcelable("video");
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setPadding(48, 48, 48, 48);
+                  button = new Button(this);
+                  button.setText("Выбрать видео");
+                  status = new TextView(this);
+                  status.setGravity(Gravity.CENTER);
+                  box.addView(button);
+                  box.addView(status);
+                  setContentView(box);
+                  button.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("video/*");
+                      startActivityForResult(i, 1);
+                  });
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  out.putParcelable("video", video);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (result != RESULT_OK || data == null) return;
+                  if (request == 1) {
+                      video = data.getData();
+                      Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("audio/mpeg");
+                      i.putExtra(Intent.EXTRA_TITLE, "audio.mp3");
+                      startActivityForResult(i, 2);
+                  } else {
+                      Uri target = data.getData();
+                      button.setEnabled(false);
+                      status.setText("Извлекаю звук…");
+                      new Thread(() -> {
+                          String message;
+                          try {
+                              extract(video, target);
+                              message = "Готово! Файл сохранён.";
+                          } catch (Exception e) {
+                              try {
+                                  DocumentsContract.deleteDocument(getContentResolver(), target);
+                              } catch (Exception ignored) { }
+                              message = "Ошибка: " + e.getMessage();
+                          }
+                          String text = message;
+                          runOnUiThread(() -> {
+                              status.setText(text);
+                              button.setEnabled(true);
+                          });
+                      }).start();
+                  }
+              }
+
+              private void extract(Uri from, Uri to) throws Exception {
+                  MediaExtractor in = new MediaExtractor();
+                  MediaCodec codec = null;
+                  AndroidLame lame = null;
+                  try (OutputStream out = getContentResolver().openOutputStream(to)) {
+                      in.setDataSource(this, from, null);
+                      MediaFormat format = null;
+                      for (int t = 0; t < in.getTrackCount(); t++) {
+                          MediaFormat f = in.getTrackFormat(t);
+                          if (f.getString(MediaFormat.KEY_MIME).startsWith("audio/")) {
+                              format = f;
+                              in.selectTrack(t);
+                              break;
+                          }
+                      }
+                      if (format == null) throw new Exception("в видео нет звука");
+                      codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
+                      codec.configure(format, null, null, 0);
+                      codec.start();
+                      int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                      int channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                      MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                      byte[] mp3 = new byte[65536];
+                      boolean inputDone = false;
+                      while (true) {
+                          if (!inputDone) {
+                              int i = codec.dequeueInputBuffer(10000);
+                              if (i >= 0) {
+                                  int size = in.readSampleData(codec.getInputBuffer(i), 0);
+                                  if (size < 0) {
+                                      codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inputDone = true;
+                                  } else {
+                                      codec.queueInputBuffer(i, 0, size, in.getSampleTime(), 0);
+                                      in.advance();
+                                  }
+                              }
+                          }
+                          int o = codec.dequeueOutputBuffer(info, 10000);
+                          if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              MediaFormat f = codec.getOutputFormat();
+                              rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                              channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                          } else if (o >= 0) {
+                              ByteBuffer data = codec.getOutputBuffer(o);
+                              data.position(info.offset);
+                              data.limit(info.offset + info.size);
+                              ShortBuffer pcm = data.order(ByteOrder.nativeOrder()).asShortBuffer();
+                              int frames = pcm.remaining() / channels;
+                              if (frames > 0) {
+                                  if (lame == null) {
+                                      lame = new LameBuilder()
+                                              .setInSampleRate(rate)
+                                              .setOutSampleRate(Math.min(rate, 48000))
+                                              .setOutChannels(Math.min(channels, 2))
+                                              .setOutBitrate(192)
+                                              .build();
+                                  }
+                                  short[] left = new short[frames];
+                                  short[] right = new short[frames];
+                                  for (int n = 0; n < frames; n++) {
+                                      left[n] = pcm.get(n * channels);
+                                      right[n] = pcm.get(n * channels + (channels > 1 ? 1 : 0));
+                                  }
+                                  byte[] chunk = new byte[frames * 5 / 4 + 7200];
+                                  int bytes = lame.encode(left, right, frames, chunk);
+                                  if (bytes < 0) throw new Exception("ошибка кодирования MP3");
+                                  out.write(chunk, 0, bytes);
+                              }
+                              codec.releaseOutputBuffer(o, false);
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                          }
+                      }
+                      if (lame == null) throw new Exception("не удалось прочитать звук");
+                      int bytes = lame.flush(mp3);
+                      if (bytes > 0) out.write(mp3, 0, bytes);
+                  } finally {
+                      in.release();
+                      if (codec != null) codec.release();
+                      if (lame != null) lame.close();
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: build/outputs/apk/debug/*.apk
