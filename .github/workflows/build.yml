@@ -43,7 +43,7 @@ jobs:
           EOF
           cat > src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="Звук из видео"
+              <application xmlns:tools="http://schemas.android.com/tools" tools:replace="android:label,android:theme" android:label="Звук из видео"
                   android:theme="@android:style/Theme.Material">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
